@@ -4,7 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 
 
-def show(snapshot, records, park):
+def show(snapshot, records, park, wake_all):
     root = tk.Tk()
     root.title("워크트리 재우기")
     root.geometry("460x380")
@@ -60,6 +60,13 @@ def show(snapshot, records, park):
         if len(jobs) == 1:
             root.after(100, finish)
 
+    def restore(workspace, label):
+        if workspace not in jobs:
+            jobs[workspace] = (pool.submit(wake_all, workspace), label, None)
+            update_buttons()
+            if len(jobs) == 1:
+                root.after(100, finish)
+
     def session_options(workspace):
         tabs = {t["tab_id"]: t for t in snap["tabs"]}
         agents = {p["pane_id"]: p for p in snap["agents"]}
@@ -104,11 +111,14 @@ def show(snapshot, records, park):
                 status.set(f"{label} · {detail or '열린 세션 없음'}")
 
     def update_buttons():
-        for wid, (button, select, disabled_reason) in buttons.items():
+        for wid, (button, select, wake_button, disabled_reason) in buttons.items():
             select.state(["disabled" if disabled_reason or wid in jobs else "!disabled"])
+            if wake_button:
+                wake_button.state(["disabled" if wid in jobs else "!disabled"])
             if wid in jobs:
                 future = jobs[wid][0]
-                button.configure(text="재우는 중" if future.running() or future.done() else "대기 중")
+                activity = "깨우는 중" if jobs[wid][2] is None else "재우는 중"
+                button.configure(text=activity if future.running() or future.done() else "대기 중")
                 button.state(["disabled"])
             else:
                 button.configure(text=disabled_reason or "전체 재우기")
@@ -123,10 +133,13 @@ def show(snapshot, records, park):
             completed = True
             try:
                 count, issues = future.result()
-                status.set(f"{label} · {count}개 세션 재움" if count else f"{label} · 새로 재운 세션이 없어요.")
+                if selected is None:
+                    status.set(f"{label} · {count}개 세션 복원")
+                else:
+                    status.set(f"{label} · {count}개 세션 재움" if count else f"{label} · 새로 재운 세션이 없어요.")
             except Exception as err:
                 status.set(f"{label} · {err}")
-                issues = {"error": selected}
+                issues = {} if selected is None else {"error": selected}
             for reason, affected in issues.items():
                 descriptions = {
                     "timeout": "종료를 확인하지 못했어요. 상태를 다시 확인하고 재울까요?",
@@ -186,14 +199,19 @@ def show(snapshot, records, park):
         for i, (wid, label, disabled_reason, count) in enumerate(view):
             text = f"● {label} ({count}개 재움)" if count else label
             title = ttk.Label(rows, text=text, foreground="#155fba" if count else None)
-            title.grid(row=i, column=0, sticky="ew", padx=(5, 8), pady=5)
+            title.grid(row=2*i, column=0, sticky="ew", padx=(5, 8), pady=5)
             title.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(80, e.width)))
             select = ttk.Button(rows, text="세션 선택", width=10,
                                 command=lambda w=wid, name=label: choose(w, name, True))
-            select.grid(row=i, column=1, padx=2)
+            select.grid(row=2*i, column=1, padx=2)
             button = ttk.Button(rows, width=12, command=lambda w=wid, name=label: choose(w, name, False))
-            button.grid(row=i, column=2, sticky="e", padx=2, pady=4)
-            buttons[wid] = button, select, disabled_reason
+            button.grid(row=2*i, column=2, sticky="e", padx=2, pady=4)
+            wake_button = None
+            if count:
+                wake_button = ttk.Button(rows, text="모두 깨우기", width=12,
+                                         command=lambda w=wid, name=label: restore(w, name))
+                wake_button.grid(row=2*i+1, column=2, sticky="e", padx=2, pady=(0, 4))
+            buttons[wid] = button, select, wake_button, disabled_reason
         update_buttons()
 
     def request_refresh():
@@ -212,7 +230,7 @@ def show(snapshot, records, park):
             snap, saved = reading.result()
             render()
             if first:
-                status.set("다시 쓰려면 허더에서 워크트리를 선택하세요.")
+                status.set("일부만 재웠다면 다시 쓸 탭을 선택하세요.")
         except Exception as err:
             status.set(str(err))
         reading = None

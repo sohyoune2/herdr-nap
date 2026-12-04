@@ -1,6 +1,7 @@
 ﻿import argparse
 import contextlib
 import hashlib
+import io
 import json
 import msvcrt
 import os
@@ -14,7 +15,7 @@ from native_session import claude_session, codex_exit_ids, new_id
 
 parser = argparse.ArgumentParser(description="Herdr 워크트리 메모리 절약")
 parser.add_argument("--session", help="Herdr 세션 이름")
-parser.add_argument("action", nargs="?", default="menu", choices=["menu", "open-menu", "list", "sleep", "wake", "watch", "view-watch", "reconcile"])
+parser.add_argument("action", nargs="?", default="menu", choices=["menu", "open-menu", "list", "sleep", "wake", "watch", "view-watch", "sidebar-start", "sidebar-watch", "reconcile"])
 parser.add_argument("workspace", nargs="?")
 parser.add_argument("--allow-fresh-codex", action="store_true", help="대화 ID 없는 Codex를 새 대화로 복귀")
 args = parser.parse_args()
@@ -121,6 +122,17 @@ def start_watch():
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def socket_request(method, params):
+    request = {"id": "herdr-nap", "method": method, "params": params}
+    with open("\\\\.\\pipe\\" + socket_path, "r+b", buffering=0) as pipe:
+        pipe.write(json.dumps(request).encode() + b"\n")
+        with io.BufferedReader(pipe) as reader:
+            response = json.loads(reader.readline())
+    if "error" in response:
+        raise RuntimeError(str(response["error"]))
+    return response["result"]
+
+
 def update_agent_list(hidden_panes):
     params = {"source": "plugin:local.herdr-nap"}
     method = "agent.view.clear"
@@ -129,13 +141,36 @@ def update_agent_list(hidden_panes):
                   for i in range(0, len(hidden_panes), 32)]
         method = "agent.view.set"
         params.update(label="filtered", filter={"op": "not", "filter": {"op": "any", "filters": groups}})
-    request = {"id": "nap-agent-list", "method": method, "params": params}
-    with open("\\\\.\\pipe\\" + socket_path, "r+b", buffering=0) as pipe:
-        pipe.write(json.dumps(request).encode() + b"\n")
-        response = json.loads(pipe.readline())
-    if "error" in response:
-        raise RuntimeError(str(response["error"]))
-    return response["result"]
+    return socket_request(method, params)
+
+
+def compact_sidebar():
+    config = Path(os.environ.get("HERDR_CONFIG_PATH") or
+                  Path(os.environ.get("XDG_CONFIG_HOME") or os.environ["APPDATA"]) / "herdr/config.toml")
+    return config.exists() and '"$herdr_line"' in config.read_text(encoding="utf-8-sig")
+
+
+def publish_sidebar():
+    colors = {"working": "🟡", "blocked": "🔴", "done": "🟢", "idle": "○"}
+    for w in socket_request("workspace.list", {})["workspaces"]:
+        tokens = w.get("tokens") or {}
+        dot = "🔵" if tokens.get("herdr_nap") in ("●", "◐") else colors.get(w["agent_status"], "·")
+        line = dot + " " + (w.get("label") or w["workspace_id"])
+        if tokens.get("herdr_line") != line:
+            socket_request("workspace.report_metadata", {"workspace_id": w["workspace_id"],
+                           "source": "user:herdr-nap", "tokens": {"herdr_line": line}})
+
+
+def sidebar_watch():
+    with lock("sidebar.lock"):
+        marker = Path(socket_path)
+        server = marker.read_bytes()
+        while marker.exists() and marker.read_bytes() == server and compact_sidebar():
+            try:
+                publish_sidebar()
+            except (OSError, RuntimeError, ValueError):
+                pass
+            time.sleep(1)
 
 
 def watch_agent_list():
@@ -271,6 +306,8 @@ def park(workspace, fresh, selected=None, report=None):
             if target.get("agent_status") not in ("idle", "done"):
                 continue
             row["await_workspace_exit"] = live["focused_workspace_id"] == workspace
+            if row["await_workspace_exit"]:
+                row["parked_focus"] = live["focused_pane_id"]
             if row["await_workspace_exit"] and not started_here:
                 break
             rows[key] = row
@@ -305,20 +342,49 @@ def park(workspace, fresh, selected=None, report=None):
 
 
 def wake_due(row):
-    if row.get("await_workspace_exit"):
-        return False
     if row["phase"] == "sleeping":
         return True
     return (row["phase"] == "복귀 결과 확인 필요" and row.get("wake_attempts", 0) < 3
             and time.time() >= row.get("wake_retry_at", 0))
 
 
-def wake(workspace, rows, automatic=False):
+def automatic_targets(snap, rows):
+    workspace = snap["focused_workspace_id"]
+    focus = snap["focused_pane_id"]
+    panes = [p for p in snap["panes"] if p["workspace_id"] == workspace]
+    parked = {p["pane_id"] for p in panes if (r := rows.get(p["pane_id"]))
+              and r["terminal"] == p["terminal_id"] and r.get("confirmed")
+              and r["phase"] in ("sleeping", "복귀 결과 확인 필요")}
+    mixed = any(p.get("agent") and p["pane_id"] not in parked for p in panes)
+    targets = set()
+    if focus in parked and any(p["pane_id"] == focus and p.get("agent") for p in panes):
+        if not shell_ready(process(focus)):
+            return targets
+    for key in parked:
+        row = rows[key]
+        if mixed and key != focus:
+            continue
+        if row.get("await_workspace_exit") and not (
+                key == focus and row.get("parked_focus") and row["parked_focus"] != focus):
+            continue
+        if wake_due(row):
+            targets.add(key)
+    return targets
+
+
+def wake(workspace, rows, targets=None):
     snap = snapshot()
+    if targets is not None:
+        targets = targets & automatic_targets(snap, rows)
     panes = {p["pane_id"]: p for p in snap["panes"]}
     for key, row in list(rows.items()):
-        if row["workspace"] != workspace or (automatic and not wake_due(row)):
+        if row["workspace"] != workspace or (targets is not None and key not in targets):
             continue
+        if targets is not None:
+            current = snapshot()
+            if (current["focused_workspace_id"], current["focused_pane_id"]) != (
+                    workspace, snap["focused_pane_id"]):
+                break
         p = panes.get(key)
         if not p or p["terminal_id"] != row["terminal"]:
             row["phase"] = "터미널이 교체되어 복귀 보류"
@@ -362,6 +428,16 @@ def wake(workspace, rows, automatic=False):
         update_marker(workspace, rows)
 
 
+def wake_all(workspace):
+    with lock("state.lock"):
+        rows = records()
+        selected = {k for k, r in rows.items() if r["workspace"] == workspace and r.get("confirmed")}
+        wake(workspace, rows)
+        if selected & rows.keys():
+            raise RuntimeError("일부 세션의 복원을 확인하지 못했어요.")
+        return len(selected), {}
+
+
 def monitor():
     next_check = 0
     marker = Path(socket_path)
@@ -385,8 +461,9 @@ def monitor():
                             for row in left:
                                 row.pop("await_workspace_exit")
                             save(rows)
-                        if any(r["workspace"] == focused and wake_due(r) for r in rows.values()):
-                            wake(focused, rows, automatic=True)
+                        targets = automatic_targets(snap, rows)
+                        if targets:
+                            wake(focused, rows, targets)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
                     time.sleep(2)
     except OSError:
@@ -394,6 +471,16 @@ def monitor():
 
 
 def main():
+    if args.action == "sidebar-start":
+        if compact_sidebar():
+            publish_sidebar()
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *session, "sidebar-watch"],
+                             creationflags=hidden, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if args.action == "sidebar-watch":
+        sidebar_watch()
+        return
     if args.action == "reconcile":
         with lock("state.lock"):
             rows, snap = records(), snapshot()
@@ -406,7 +493,7 @@ def main():
         return
     if args.action == "open-menu":
         from nap_window import show
-        show(snapshot, records, park)
+        show(snapshot, records, park, wake_all)
         return
     if args.action == "watch":
         monitor()

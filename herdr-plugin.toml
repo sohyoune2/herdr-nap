@@ -1,9 +1,13 @@
 id = "local.herdr-nap"
 name = "워크트리 재우기"
-version = "0.1.0"
+version = "0.1.1"
 min_herdr_version = "0.9.5"
 platforms = ["windows"]
 description = "유휴 에이전트를 종료하고 워크트리를 다시 선택하면 같은 탭에서 실행합니다."
+
+[[startup]]
+command = ["python", "herdr_nap.py", "sidebar-start"]
+platforms = ["windows"]
 
 [[actions]]
 id = "choose"

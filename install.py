@@ -20,7 +20,9 @@ type = "shell"
 description = "워크트리 재우기"
 command = "{ACTION}"
 '''
-ROWS = 'rows = [["state_icon", { token = "$herdr_nap", fg = "#388BFD" }, "workspace"], ["branch", "git_status"]]'
+OLD_ROWS = 'rows = [["state_icon", { token = "$herdr_nap", fg = "#388BFD" }, "workspace"], ["branch", "git_status"]]'
+NAME_FIRST_ROWS = 'rows = [["workspace", "state_icon", { token = "$herdr_nap", fg = "#388BFD" }], ["branch", "git_status"]]'
+ROWS = 'rows = [["$herdr_line"], ["branch", "git_status"]]'
 
 
 def contains_key(value, key):
@@ -45,8 +47,14 @@ def plan(original):
     spaces = doc.get("ui", {}).get("sidebar", {}).get("spaces")
     if spaces is None:
         additions.append("\n[ui.sidebar.spaces]\n" + ROWS + "\n")
-    elif "$herdr_nap" not in str(spaces.get("rows", [])):
-        notes.append("기존 사이드바 레이아웃을 유지했습니다. 파란 점을 추가하려면 README.md를 참고하세요.")
+    else:
+        for legacy in (OLD_ROWS, NAME_FIRST_ROWS):
+            if spaces.get("rows") == tomllib.loads(legacy)["rows"] and legacy.encode() in original:
+                original = original.replace(legacy.encode(), ROWS.encode(), 1)
+                break
+        else:
+            if "$herdr_line" not in str(spaces.get("rows", [])):
+                notes.append("기존 사이드바 레이아웃을 유지했습니다. 단일 점 표시는 README.md를 참고하세요.")
     result = original + "".join("\n" + block for block in additions).encode("utf-8")
     tomllib.loads(result.decode("utf-8-sig"))
     return result, notes
@@ -80,11 +88,13 @@ def install():
                 print("기존 설정 백업:", backup)
             subprocess.run([exe, "plugin", "link", str(ROOT), "--enabled"], check=True)
             os.replace(tmp, config)
+            subprocess.run([sys.executable, str(ROOT / "herdr_nap.py"), "sidebar-start"], check=True)
             subprocess.run([exe, "server", "reload-config"], check=True)
         finally:
             tmp.unlink(missing_ok=True)
     else:
         subprocess.run([exe, "plugin", "link", str(ROOT), "--enabled"], check=True)
+        subprocess.run([sys.executable, str(ROOT / "herdr_nap.py"), "sidebar-start"], check=True)
     for note in notes:
         print(note)
     print("설치 완료. 워크트리 재우기.cmd 또는 허더에 등록된 단축키로 실행하세요.")
