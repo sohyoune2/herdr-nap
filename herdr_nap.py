@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from native_session import claude_session, codex_exit_ids, new_id
+from sidebar import line_changes
 
 parser = argparse.ArgumentParser(description="Herdr 워크트리 메모리 절약")
 parser.add_argument("--session", help="Herdr 세션 이름")
@@ -147,22 +148,19 @@ def update_agent_list(hidden_panes):
 def compact_sidebar():
     config = Path(os.environ.get("HERDR_CONFIG_PATH") or
                   Path(os.environ.get("XDG_CONFIG_HOME") or os.environ["APPDATA"]) / "herdr/config.toml")
-    return config.exists() and '"$herdr_line"' in config.read_text(encoding="utf-8-sig")
+    return config.exists() and "$nap_line_sleep" in config.read_text(encoding="utf-8-sig")
 
 
 def publish_sidebar():
-    colors = {"working": "🟡", "blocked": "🔴", "done": "🟢", "idle": "○"}
     for w in socket_request("workspace.list", {})["workspaces"]:
-        tokens = w.get("tokens") or {}
-        dot = "🔵" if tokens.get("herdr_nap") in ("●", "◐") else colors.get(w["agent_status"], "·")
-        line = dot + " " + (w.get("label") or w["workspace_id"])
-        if tokens.get("herdr_line") != line:
+        changes = line_changes(w)
+        if changes:
             socket_request("workspace.report_metadata", {"workspace_id": w["workspace_id"],
-                           "source": "user:herdr-nap", "tokens": {"herdr_line": line}})
+                           "source": "user:herdr-nap", "tokens": changes})
 
 
 def sidebar_watch():
-    with lock("sidebar.lock"):
+    with lock("sidebar-cells.lock"):
         marker = Path(socket_path)
         server = marker.read_bytes()
         while marker.exists() and marker.read_bytes() == server and compact_sidebar():

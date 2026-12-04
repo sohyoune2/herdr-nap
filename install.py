@@ -10,6 +10,7 @@ from pathlib import Path
 if sys.version_info < (3, 11):
     sys.exit("Windows용 Python 3.11 이상이 필요합니다.")
 import tomllib
+from sidebar import PALETTE, token_name
 
 ROOT = Path(__file__).resolve().parent
 ACTION = "herdr plugin action invoke choose --plugin local.herdr-nap"
@@ -22,7 +23,10 @@ command = "{ACTION}"
 '''
 OLD_ROWS = 'rows = [["state_icon", { token = "$herdr_nap", fg = "#388BFD" }, "workspace"], ["branch", "git_status"]]'
 NAME_FIRST_ROWS = 'rows = [["workspace", "state_icon", { token = "$herdr_nap", fg = "#388BFD" }], ["branch", "git_status"]]'
-ROWS = 'rows = [["$herdr_line"], ["branch", "git_status"]]'
+EMOJI_ROWS = 'rows = [["$herdr_line"], ["branch", "git_status"]]'
+STATUS_ROW = ", ".join('{ token = "$%s", fg = "%s" }' % (token_name(status), color)
+                       for status, color in PALETTE.items())
+ROWS = 'rows = [[' + STATUS_ROW + '], ["branch", "git_status"]]'
 
 
 def contains_key(value, key):
@@ -48,12 +52,12 @@ def plan(original):
     if spaces is None:
         additions.append("\n[ui.sidebar.spaces]\n" + ROWS + "\n")
     else:
-        for legacy in (OLD_ROWS, NAME_FIRST_ROWS):
+        for legacy in (OLD_ROWS, NAME_FIRST_ROWS, EMOJI_ROWS):
             if spaces.get("rows") == tomllib.loads(legacy)["rows"] and legacy.encode() in original:
                 original = original.replace(legacy.encode(), ROWS.encode(), 1)
                 break
         else:
-            if "$herdr_line" not in str(spaces.get("rows", [])):
+            if "$nap_line_sleep" not in str(spaces.get("rows", [])):
                 notes.append("기존 사이드바 레이아웃을 유지했습니다. 단일 점 표시는 README.md를 참고하세요.")
     result = original + "".join("\n" + block for block in additions).encode("utf-8")
     tomllib.loads(result.decode("utf-8-sig"))
