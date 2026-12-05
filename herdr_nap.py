@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from native_session import claude_session, codex_exit_ids, new_id
+from native_session import UUID, claude_session, codex_exit_ids, new_id
 from sidebar import line_changes
 
 parser = argparse.ArgumentParser(description="Herdr 워크트리 메모리 절약")
@@ -89,6 +89,7 @@ def candidate(pane, info, fresh):
     if not uid and not fresh:
         return
     return dict(workspace=pane["workspace_id"], pane=pane["pane_id"], terminal=pane["terminal_id"],
+                tab=pane["tab_id"], server=Path(socket_path).read_bytes().hex(),
                 kind=kind, uid=uid, shell=info["shell_pid"], pid=fg[0]["pid"],
                 name=pane.get("name"),
                 cwd=pane.get("cwd"), phase="sleeping")
@@ -370,6 +371,73 @@ def automatic_targets(snap, rows):
     return targets
 
 
+def launch_saved(key, row):
+    option = "--resume" if row["kind"] == "claude" else "resume"
+    if row.get("new_claude_session"):
+        option = "--session-id"
+    suffix = hashlib.sha256(row["terminal"].encode()).hexdigest()[:16]
+    name = row["name"] or f"nap-{suffix}"
+    api("agent", "start", name, "--kind", row["kind"], "--pane", key, "--", option, row["uid"])
+    if not row["name"]:
+        run("agent", "rename", key, "--clear")
+
+
+def recover_restarted(rows, snap, server):
+    """Reattach saved conversations to their persistent pane after a server restart."""
+    panes = {p["pane_id"]: p for p in snap["panes"]}
+    for key, row in list(rows.items()):
+        p = panes.get(key)
+        if (not p or not row.get("confirmed") or row.get("kind") not in ("codex", "claude")
+                or not re.fullmatch(UUID, row.get("uid") or "")
+                or p["workspace_id"] != row["workspace"] or row.get("tab", p["tab_id"]) != p["tab_id"]
+                or not p.get("cwd") or os.path.normcase(os.path.normpath(p["cwd"])) !=
+                os.path.normcase(os.path.normpath(row.get("cwd") or ""))):
+            continue
+        if row.get("server") == server or (not row.get("server") and p["terminal_id"] == row["terminal"]):
+            continue
+        uid = row["uid"]
+        ref = p.get("agent_session") or {}
+        if ref and (ref.get("value") != uid or ref.get("agent") != row["kind"]):
+            continue
+        info = process(key)
+        if not shell_ready(info):
+            kind = row["kind"]
+            def matching_process(f):
+                argv = f.get("argv") or []
+                binary = f["name"].lower()
+                agent_cli = binary == kind + ".exe" or (
+                    binary == "node.exe" and len(argv) > 1 and Path(argv[1]).name.lower() == kind + ".js")
+                return agent_cli and (ref.get("value") == uid or uid in argv)
+
+            if p.get("agent") == kind and any(matching_process(f) for f in info["foreground_processes"]):
+                del rows[key]
+                save(rows)
+                update_marker(row["workspace"], rows)
+            continue
+        if any(k != key and r.get("uid") == uid for k, r in rows.items()):
+            continue
+        if row.get("restore_server") != server:
+            row.update(restore_server=server, restore_attempts=0, restore_after=time.time() + 5)
+            save(rows)
+        if time.time() < row["restore_after"] or row["restore_attempts"] >= 3:
+            continue
+        latest = snapshot()["panes"]
+        if any(v["pane_id"] != key and v.get("agent") and
+               (v.get("agent_session") or {}).get("value") == uid for v in latest):
+            continue
+        fresh = next((v for v in latest if v["pane_id"] == key), {})
+        if (any(fresh.get(field) != p.get(field) for field in
+                ("terminal_id", "tab_id", "cwd", "agent_session", "agent"))
+                or not shell_ready(process(key))):
+            continue
+        row.update(restore_attempts=row["restore_attempts"] + 1, restore_after=time.time() + 30)
+        save(rows)
+        try:
+            launch_saved(key, row)
+        except (RuntimeError, subprocess.TimeoutExpired) as err:
+            print(key, str(err))
+
+
 def wake(workspace, rows, targets=None):
     snap = snapshot()
     if targets is not None:
@@ -408,15 +476,7 @@ def wake(workspace, rows, targets=None):
                 if not row.get("uid"):
                     row["uid"] = new_id(row)
                     save(rows)
-                option = "--resume" if row["kind"] == "claude" else "resume"
-                if row.get("new_claude_session"):
-                    option = "--session-id"
-                extra = ["--", option, row["uid"]]
-                suffix = hashlib.sha256(row["terminal"].encode()).hexdigest()[:16]
-                name = row["name"] or f"nap-{suffix}"
-                api("agent", "start", name, "--kind", row["kind"], "--pane", key, *extra)
-                if not row["name"]:
-                    run("agent", "rename", key, "--clear")
+                launch_saved(key, row)
                 del rows[key]
                 print(key, "복귀 완료")
             except (RuntimeError, subprocess.TimeoutExpired) as err:
@@ -451,6 +511,7 @@ def monitor():
                             return
                         snap = snapshot()
                         if time.monotonic() >= next_check:
+                            recover_restarted(rows, snap, server.hex())
                             reconcile(rows, snap)
                             next_check = time.monotonic() + 10
                         focused = snap["focused_workspace_id"]
@@ -470,6 +531,8 @@ def monitor():
 
 def main():
     if args.action == "sidebar-start":
+        if records():
+            start_watch()
         if compact_sidebar():
             publish_sidebar()
             subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *session, "sidebar-watch"],
