@@ -60,14 +60,14 @@ def show(snapshot, records, park, wake_all, restore_last):
         if len(jobs) == 1:
             root.after(100, finish)
 
-    def restore(workspace, label):
-        if workspace not in jobs:
-            jobs[workspace] = (pool.submit(wake_all, workspace), label, None)
+    def restore(workspace, label, choices=None):
+        if workspace not in jobs and "recovery" not in jobs:
+            jobs[workspace] = (pool.submit(wake_all, workspace, choices), label, None)
             update_buttons()
             if len(jobs) == 1:
                 root.after(100, finish)
 
-    def session_options(workspace):
+    def session_options(workspace, waking=False):
         tabs = {t["tab_id"]: t for t in snap["tabs"]}
         agents = {p["pane_id"]: p for p in snap["agents"]}
         options = []
@@ -87,6 +87,12 @@ def show(snapshot, records, park, wake_all, restore_last):
             if (record.get("terminal") == p["terminal_id"] and record.get("confirmed")
                     and record.get("phase") == "sleeping"):
                 reason = "이미 재움"
+                if waking:
+                    caption = f"{name} · {record.get('name') or record['kind']}"
+                    if tab["pane_count"] > 1:
+                        caption += f" ({key.split(':')[-1]})"
+                    options.append((key, (record["terminal"], record["kind"], record.get("uid")), caption, ""))
+                    continue
             elif kind not in ("codex", "claude"):
                 reason = "일반 터미널"
             elif p.get("agent_status") not in ("idle", "done"):
@@ -94,7 +100,8 @@ def show(snapshot, records, park, wake_all, restore_last):
                     p.get("agent_status"), "에이전트 상태 미확인")
             else:
                 reason = ""
-            options.append((key, (p["terminal_id"], kind, uid), caption, reason))
+            if not waking:
+                options.append((key, (p["terminal_id"], kind, uid), caption, reason))
         return options
 
     def choose(workspace, label, customize):
@@ -112,15 +119,16 @@ def show(snapshot, records, park, wake_all, restore_last):
 
     def update_buttons():
         recover_button.state(["disabled" if jobs else "!disabled"])
-        for wid, (button, select, wake_button, disabled_reason) in buttons.items():
+        for wid, (button, select, wake_button, pick_wake, disabled_reason) in buttons.items():
             if "recovery" in jobs:
-                for widget in (select, button, wake_button):
+                for widget in (select, button, wake_button, pick_wake):
                     if widget:
                         widget.state(["disabled"])
                 continue
             select.state(["disabled" if disabled_reason or wid in jobs else "!disabled"])
             if wake_button:
                 wake_button.state(["disabled" if wid in jobs else "!disabled"])
+                pick_wake.state(["disabled" if wid in jobs else "!disabled"])
             if wid in jobs:
                 future = jobs[wid][0]
                 activity = "깨우는 중" if jobs[wid][2] is None else "재우는 중"
@@ -220,12 +228,17 @@ def show(snapshot, records, park, wake_all, restore_last):
             select.grid(row=2*i, column=1, padx=2)
             button = ttk.Button(rows, width=12, command=lambda w=wid, name=label: choose(w, name, False))
             button.grid(row=2*i, column=2, sticky="e", padx=2, pady=4)
-            wake_button = None
+            wake_button = pick_wake = None
             if count:
+                pick_wake = ttk.Button(rows, text="선택 깨우기", width=10,
+                                       command=lambda w=wid, name=label: select_sessions(
+                                           root, name, session_options(w, waking=True),
+                                           lambda choices: restore(w, name, choices), waking=True))
+                pick_wake.grid(row=2*i+1, column=1, padx=2, pady=(0, 4))
                 wake_button = ttk.Button(rows, text="모두 깨우기", width=12,
                                          command=lambda w=wid, name=label: restore(w, name))
                 wake_button.grid(row=2*i+1, column=2, sticky="e", padx=2, pady=(0, 4))
-            buttons[wid] = button, select, wake_button, disabled_reason
+            buttons[wid] = button, select, wake_button, pick_wake, disabled_reason
         update_buttons()
 
     def request_refresh():
@@ -270,9 +283,9 @@ def show(snapshot, records, park, wake_all, restore_last):
     pool.shutdown(wait=True)
 
 
-def select_sessions(parent, label, options, confirm):
+def select_sessions(parent, label, options, confirm, *, waking=False):
     dialog = tk.Toplevel(parent)
-    dialog.title(f"{label} · 재울 세션 선택")
+    dialog.title(f"{label} · " + ("깨울 세션 선택" if waking else "재울 세션 선택"))
     dialog.transient(parent)
     dialog.geometry("420x360")
     dialog.minsize(320, 230)
@@ -285,7 +298,7 @@ def select_sessions(parent, label, options, confirm):
         count = sum(var.get() for var, _ in choices.values())
         all_selected.set(1 if count and count == len(choices) else -1 if count else 0)
         select_all.state(["alternate"] if all_selected.get() == -1 else ["!alternate"])
-        apply.configure(text=f"{count}개 재우기")
+        apply.configure(text=f"{count}개 " + ("깨우기" if waking else "재우기"))
         apply.state(["!disabled"] if count else ["disabled"])
 
     def toggle_all():
@@ -314,7 +327,7 @@ def select_sessions(parent, label, options, confirm):
     body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
     dialog.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
     for i, (key, identity, caption, reason) in enumerate(options):
-        var = tk.BooleanVar(dialog, value=not reason)
+        var = tk.BooleanVar(dialog, value=not reason and not waking)
         text = f"{caption} · {reason}" if reason else caption
         row = tk.Checkbutton(body, text=text, variable=var, command=update, anchor="w",
                              justify="left", font=("맑은 고딕", 10), padx=3, pady=5)

@@ -447,15 +447,15 @@ def recover_restarted(rows, snap, server):
             print(key, str(err))
 
 
-def wake(workspace, rows, targets=None):
+def wake(workspace, rows, targets=None, *, automatic=False):
     snap = snapshot()
-    if targets is not None:
+    if automatic:
         targets = targets & automatic_targets(snap, rows)
     panes = {p["pane_id"]: p for p in snap["panes"]}
     for key, row in list(rows.items()):
         if row["workspace"] != workspace or (targets is not None and key not in targets):
             continue
-        if targets is not None:
+        if automatic:
             current = snapshot()
             if (current["focused_workspace_id"], current["focused_pane_id"]) != (
                     workspace, snap["focused_pane_id"]):
@@ -495,11 +495,22 @@ def wake(workspace, rows, targets=None):
         update_marker(workspace, rows)
 
 
-def wake_all(workspace):
-    with lock("state.lock"):
+def wake_all(workspace, choices=None):
+    with lock("state.lock", wait_seconds=90):
         rows = records()
         selected = {k for k, r in rows.items() if r["workspace"] == workspace and r.get("confirmed")}
-        wake(workspace, rows)
+        if choices is not None:
+            selected = {k for k in selected if k in choices and rows[k]["phase"] == "sleeping"
+                        and (rows[k]["terminal"], rows[k]["kind"], rows[k].get("uid")) == choices[k]}
+            if selected != set(choices):
+                raise RuntimeError("선택한 세션의 상태가 바뀌었어요. 다시 선택해 주세요.")
+            snap = snapshot()
+            if snap["focused_workspace_id"] == workspace:
+                for key, row in rows.items():
+                    if row["workspace"] == workspace and key not in selected and row["phase"] == "sleeping":
+                        row.update(await_workspace_exit=True, parked_focus=snap["focused_pane_id"])
+                save(rows)
+        wake(workspace, rows, selected)
         if selected & rows.keys():
             raise RuntimeError("일부 세션의 복원을 확인하지 못했어요.")
         return len(selected), {}
@@ -587,7 +598,7 @@ def monitor():
                             save(rows)
                         targets = automatic_targets(snap, rows)
                         if targets:
-                            wake(focused, rows, targets)
+                            wake(focused, rows, targets, automatic=True)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
                     time.sleep(2)
     except OSError:
