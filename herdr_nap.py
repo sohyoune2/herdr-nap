@@ -13,6 +13,7 @@ import sys
 import time
 from native_session import UUID, claude_session, codex_exit_ids, new_id
 from sidebar import line_changes
+from session_restore import saved_sessions, same_folder
 
 parser = argparse.ArgumentParser(description="Herdr 워크트리 메모리 절약")
 parser.add_argument("--session", help="Herdr 세션 이름")
@@ -96,10 +97,18 @@ def candidate(pane, info, fresh):
 
 
 @contextlib.contextmanager
-def lock(name):
+def lock(name, wait_seconds=0):
     with (folder / name).open("a+b") as f:
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.15)
         try:
             yield
         finally:
@@ -496,6 +505,62 @@ def wake_all(workspace):
         return len(selected), {}
 
 
+def restore_last():
+    snap = snapshot()
+    historical = saved_sessions(Path(socket_path).parent, snap)
+    restored = 0
+    missing = []
+    for pane in snap["panes"]:
+        key = pane["pane_id"]
+        if pane.get("agent"):
+            continue
+        with lock("state.lock", wait_seconds=90):
+            rows = records()
+            parked = rows.get(key, {})
+            old = historical.get(key)
+            if (parked.get("confirmed") and parked.get("workspace") == pane["workspace_id"]
+                    and parked.get("tab", pane["tab_id"]) == pane["tab_id"]
+                    and same_folder(parked.get("cwd"), pane.get("cwd"))
+                    and re.fullmatch(UUID, parked.get("uid") or "")
+                    and parked.get("kind") in ("claude", "codex")):
+                old = parked
+            latest = snapshot()["panes"]
+            current = next((p for p in latest if p["pane_id"] == key), {})
+            if (current.get("terminal_id") != pane["terminal_id"] or current.get("agent")
+                    or not same_folder(current.get("cwd"), pane.get("cwd")) or not shell_ready(process(key))):
+                continue
+            ref = current.get("agent_session") or {}
+            if ref.get("agent") in ("claude", "codex") and re.fullmatch(UUID, ref.get("value") or ""):
+                old = dict(kind=ref["agent"], uid=ref["value"], name=current.get("name"))
+            if not old or any(p.get("agent") and (p.get("agent_session") or {}).get("value") == old["uid"]
+                              for p in latest if p["pane_id"] != key):
+                missing.append(key)
+                continue
+            try:
+                launch_saved(key, {**old, "terminal": current["terminal_id"]})
+                for _ in range(25):
+                    info = process(key)
+                    if not shell_ready(info):
+                        actual = next((p for p in snapshot()["panes"] if p["pane_id"] == key), {})
+                        if (actual.get("agent") == old["kind"] and
+                                ((actual.get("agent_session") or {}).get("value") == old["uid"] or
+                                 any(old["uid"] in (f.get("argv") or []) for f in info["foreground_processes"]))):
+                            break
+                    time.sleep(.4)
+                else:
+                    missing.append(key)
+                    continue
+            except (RuntimeError, subprocess.TimeoutExpired):
+                missing.append(key)
+                continue
+            restored += 1
+            if parked.get("uid") == old["uid"]:
+                del rows[key]
+                save(rows)
+                update_marker(pane["workspace_id"], rows)
+    return restored, missing
+
+
 def monitor():
     next_check = 0
     marker = Path(socket_path)
@@ -554,7 +619,7 @@ def main():
         return
     if args.action == "open-menu":
         from nap_window import show
-        show(snapshot, records, park, wake_all)
+        show(snapshot, records, park, wake_all, restore_last)
         return
     if args.action == "watch":
         monitor()

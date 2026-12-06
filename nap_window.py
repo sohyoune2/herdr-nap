@@ -4,7 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 
 
-def show(snapshot, records, park, wake_all):
+def show(snapshot, records, park, wake_all, restore_last):
     root = tk.Tk()
     root.title("워크트리 재우기")
     root.geometry("460x380")
@@ -111,7 +111,13 @@ def show(snapshot, records, park, wake_all):
                 status.set(f"{label} · {detail or '열린 세션 없음'}")
 
     def update_buttons():
+        recover_button.state(["disabled" if jobs else "!disabled"])
         for wid, (button, select, wake_button, disabled_reason) in buttons.items():
+            if "recovery" in jobs:
+                for widget in (select, button, wake_button):
+                    if widget:
+                        widget.state(["disabled"])
+                continue
             select.state(["disabled" if disabled_reason or wid in jobs else "!disabled"])
             if wake_button:
                 wake_button.state(["disabled" if wid in jobs else "!disabled"])
@@ -133,7 +139,15 @@ def show(snapshot, records, park, wake_all):
             completed = True
             try:
                 count, issues = future.result()
-                if selected is None:
+                if workspace == "recovery":
+                    spaces = {w["workspace_id"]: w.get("label") for w in snap.get("workspaces", [])}
+                    tabs = {t["tab_id"]: t.get("label") for t in snap.get("tabs", [])}
+                    names = {p["pane_id"]: f"{spaces.get(p['workspace_id'])} / {tabs.get(p['tab_id'])}"
+                             for p in snap.get("panes", [])}
+                    detail = " · 확인 필요 " + ", ".join(names.get(k, k) for k in issues) if issues else ""
+                    status.set(f"마지막 세션 복원 · {count}개 복원{detail}")
+                    issues = {}
+                elif selected is None:
                     status.set(f"{label} · {count}개 세션 복원")
                 else:
                     status.set(f"{label} · {count}개 세션 재움" if count else f"{label} · 새로 재운 세션이 없어요.")
@@ -239,6 +253,16 @@ def show(snapshot, records, park, wake_all):
         request_refresh()
         root.after(2500, refresh)
 
+    def recover():
+        if jobs:
+            return
+        status.set("빈 탭에서 마지막 대화를 복원하는 중…")
+        jobs["recovery"] = (pool.submit(restore_last), "마지막 세션 복원", None)
+        update_buttons()
+        root.after(100, finish)
+
+    recover_button = ttk.Button(root, text="마지막 세션 복원", command=recover)
+    recover_button.grid(row=1, column=0, sticky="ew", padx=12)
     root.bind("<Escape>", lambda _: root.destroy())
     root.after_idle(refresh)
     root.mainloop()
