@@ -13,7 +13,7 @@ import sys
 import time
 from native_session import UUID, claude_session, codex_exit_ids, new_id
 from sidebar import line_changes
-from session_restore import saved_sessions, same_folder
+from session_restore import saved_sessions, same_folder, same_saved_pane
 
 parser = argparse.ArgumentParser(description="Herdr 워크트리 메모리 절약")
 parser.add_argument("--session", help="Herdr 세션 이름")
@@ -380,7 +380,27 @@ def automatic_targets(snap, rows):
     return targets
 
 
+def release_claude_exit(key, row):
+    if row["kind"] != "claude" or not re.fullmatch(UUID, row.get("uid") or ""):
+        return
+    screen = run("pane", "read", "--source", "visible", "--lines", "6", key)
+    banner = r"Resume this session with:\s*claude --resume\s+" + re.escape(row["uid"]) + r"\s*\Z"
+    if not re.search(banner, screen, re.I):
+        return
+    info = process(key)
+    if not shell_ready(info) or info["foreground_processes"][0]["name"].lower() not in ("powershell.exe", "pwsh.exe"):
+        return
+    run("pane", "send-keys", key, "ctrl+c")
+    for _ in range(15):
+        line = run("pane", "read", "--source", "visible", "--lines", "1", key).strip()
+        if line.endswith(">") and shell_ready(process(key)):
+            return
+        time.sleep(.15)
+    raise RuntimeError("Claude 종료 후 셸 프롬프트가 아직 돌아오지 않았어요.")
+
+
 def launch_saved(key, row):
+    release_claude_exit(key, row)
     option = "--resume" if row["kind"] == "claude" else "resume"
     if row.get("new_claude_session"):
         option = "--session-id"
@@ -389,6 +409,24 @@ def launch_saved(key, row):
     api("agent", "start", name, "--kind", row["kind"], "--pane", key, "--", option, row["uid"])
     if not row["name"]:
         run("agent", "rename", key, "--clear")
+
+
+def launch_verified(key, row):
+    try:
+        launch_saved(key, row)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        if shell_ready(process(key)):
+            raise
+    for _ in range(25):
+        info = process(key)
+        if not shell_ready(info):
+            actual = next((p for p in snapshot()["panes"] if p["pane_id"] == key), {})
+            if (actual.get("agent") == row["kind"] and actual.get("terminal_id") == row["terminal"]
+                    and ((actual.get("agent_session") or {}).get("value") == row["uid"]
+                         or any(row["uid"] in (f.get("argv") or []) for f in info["foreground_processes"]))):
+                return
+        time.sleep(.4)
+    raise RuntimeError("원래 대화가 실행됐는지 확인하지 못했어요.")
 
 
 def recover_restarted(rows, snap, server):
@@ -461,6 +499,15 @@ def wake(workspace, rows, targets=None, *, automatic=False):
                     workspace, snap["focused_pane_id"]):
                 break
         p = panes.get(key)
+        if (not automatic and p and same_saved_pane(row, p) and row.get("server")
+                and row["server"] != Path(socket_path).read_bytes().hex() and not p.get("agent")):
+            info = process(key)
+            ref = p.get("agent_session") or {}
+            if (shell_ready(info) and (not ref or ref.get("value") == row.get("uid"))
+                    and not any(v.get("agent") and (v.get("agent_session") or {}).get("value") == row.get("uid")
+                                for v in panes.values() if v["pane_id"] != key and row.get("uid"))):
+                row.update(terminal=p["terminal_id"], shell=info["shell_pid"], server=Path(socket_path).read_bytes().hex())
+                save(rows)
         if not p or p["terminal_id"] != row["terminal"]:
             row["phase"] = "터미널이 교체되어 복귀 보류"
             save(rows)
@@ -483,9 +530,10 @@ def wake(workspace, rows, targets=None, *, automatic=False):
             save(rows)
             try:
                 if not row.get("uid"):
-                    row["uid"] = new_id(row)
+                    previous = saved_sessions(Path(socket_path).parent, snap).get(key, {})
+                    row["uid"] = previous.get("uid") if previous.get("kind") == row["kind"] else new_id(row)
                     save(rows)
-                launch_saved(key, row)
+                launch_verified(key, row)
                 del rows[key]
                 print(key, "복귀 완료")
             except (RuntimeError, subprocess.TimeoutExpired) as err:
@@ -500,7 +548,7 @@ def wake_all(workspace, choices=None):
         rows = records()
         selected = {k for k, r in rows.items() if r["workspace"] == workspace and r.get("confirmed")}
         if choices is not None:
-            selected = {k for k in selected if k in choices and rows[k]["phase"] == "sleeping"
+            selected = {k for k in selected if k in choices and rows[k]["phase"] in ("sleeping", "복귀 결과 확인 필요")
                         and (rows[k]["terminal"], rows[k]["kind"], rows[k].get("uid")) == choices[k]}
             if selected != set(choices):
                 raise RuntimeError("선택한 세션의 상태가 바뀌었어요. 다시 선택해 주세요.")
@@ -548,19 +596,7 @@ def restore_last():
                 missing.append(key)
                 continue
             try:
-                launch_saved(key, {**old, "terminal": current["terminal_id"]})
-                for _ in range(25):
-                    info = process(key)
-                    if not shell_ready(info):
-                        actual = next((p for p in snapshot()["panes"] if p["pane_id"] == key), {})
-                        if (actual.get("agent") == old["kind"] and
-                                ((actual.get("agent_session") or {}).get("value") == old["uid"] or
-                                 any(old["uid"] in (f.get("argv") or []) for f in info["foreground_processes"]))):
-                            break
-                    time.sleep(.4)
-                else:
-                    missing.append(key)
-                    continue
+                launch_verified(key, {**old, "terminal": current["terminal_id"]})
             except (RuntimeError, subprocess.TimeoutExpired):
                 missing.append(key)
                 continue

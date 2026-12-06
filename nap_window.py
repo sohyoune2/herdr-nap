@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 import tkinter as tk
 from tkinter import ttk
+from session_restore import same_saved_pane
 
 
 def show(snapshot, records, park, wake_all, restore_last):
@@ -84,8 +85,10 @@ def show(snapshot, records, park, wake_all, restore_last):
                 caption += f" ({p['pane_id'].split(':')[-1]})"
             key = p["pane_id"]
             record = saved.get(key, {})
-            if (record.get("terminal") == p["terminal_id"] and record.get("confirmed")
-                    and record.get("phase") == "sleeping"):
+            if ((record.get("terminal") == p["terminal_id"] or (not kind and same_saved_pane(record, p)))
+                    and record.get("confirmed")
+                    and (record.get("phase") == "sleeping" or
+                         (record.get("phase") == "복귀 결과 확인 필요" and not kind))):
                 reason = "이미 재움"
                 if waking:
                     caption = f"{name} · {record.get('name') or record['kind']}"

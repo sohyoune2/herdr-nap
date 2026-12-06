@@ -11,6 +11,12 @@ def same_folder(left, right):
                 os.path.normcase(os.path.normpath(right)))
 
 
+def same_saved_pane(row, pane):
+    return (row.get("confirmed") and row.get("pane") == pane.get("pane_id")
+            and row.get("workspace") == pane.get("workspace_id") and row.get("tab") == pane.get("tab_id")
+            and same_folder(row.get("cwd"), pane.get("cwd")))
+
+
 def public_number(suffix):
     alphabet = "123456789ABCDEFGHJKMNPQRSTVWXYZ0"
     number = 0

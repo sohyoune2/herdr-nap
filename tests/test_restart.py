@@ -7,6 +7,22 @@ with patch.object(sys, "argv", ["herdr_nap.py"]):
     import herdr_nap as nap
 
 
+@pytest.mark.parametrize("case", ["stuck", "prompt", "other session", "busy"])
+def test_release_only_known_claude_exit(monkeypatch, case):
+    uid = "12345678-1234-1234-1234-123456789abc"
+    banner = "Resume this session with:\nclaude --resume " + uid
+    if case == "prompt":
+        banner += "\nPS C:\\repo>"
+    elif case == "other session":
+        banner = banner.replace(uid, "unrelated")
+    run = Mock(side_effect=[banner, "", "PS C:\\repo>"])
+    monkeypatch.setattr(nap, "run", run)
+    monkeypatch.setattr(nap, "process", lambda _: dict(shell_pid=1, foreground_processes=[
+        dict(pid=2 if case == "busy" else 1, name="powershell.exe")]))
+    nap.release_claude_exit("p", dict(kind="claude", uid=uid))
+    assert any(c.args == ("pane", "send-keys", "p", "ctrl+c") for c in run.call_args_list) == (case == "stuck")
+
+
 @pytest.fixture
 def recovery(monkeypatch):
     uid = "12345678-1234-1234-1234-123456789abc"
